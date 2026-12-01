@@ -821,3 +821,32 @@ dialog::backdrop {
   .ga-report { padding: 20px; }
   .ga-report .section-head { align-items: flex-start; flex-wrap: wrap; }
 }
+
+.op-filters { display: flex; align-items: end; flex-wrap: wrap; gap: 14px; margin: 18px 0; }
+.op-filters > div { display: grid; gap: 6px; }
+.op-filters input { width: 145px; max-width: 100%; }
+.op-filters p { margin: 0 0 9px; }
+.op-table { min-width: 760px; }
+.op-table td:first-child, .op-table td:nth-child(2) { max-width: 280px; }
+.op-table a { color: #277765; overflow-wrap: anywhere; }
+#ga-builder { margin-top: 22px; }
+#builder-form, .builder-templates { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 18px; }
+#builder-form fieldset { display: flex; gap: 14px; flex-wrap: wrap; width: 100%; border: 1px solid #dce8e2; border-radius: 8px; padding: 12px; }
+#builder-form fieldset label { display: inline-flex; align-items: center; gap: 5px; }
+#builder-form fieldset input { margin: 0; }
+#builder-dates:not([hidden]) { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.builder-templates { border-top: 1px solid #edf2ef; padding-top: 16px; }
+.workspace-controls {display:flex; gap:12px; align-items:end; flex-wrap:wrap; margin-block:12px;}
+.workspace-controls label {display:inline-grid; gap:4px;}
+.workspace-controls fieldset {border:1px solid #dce8e2; border-radius:8px; padding:10px;}
+.workspace-controls fieldset label {display:inline-flex; align-items:center;}
+.workspace-controls input[type=checkbox] {width:auto;}
+.schedule-row {border-top:1px solid #dce8e2; padding:12px 0; overflow-wrap:anywhere;}
+.schedule-row button, .schedule-row input {margin:4px;}
+#reports-view details {margin-top:12px;}
+#reports-view summary, #schedule-details summary {cursor:pointer;}
+#mcp-grants { border-top: 1px solid #dce8e2; margin-top: 16px; padding-top: 12px; }
+#mcp-grants h3 { margin: 0; font-size: 14px; }
+#mcp-secret-container { margin-top: 10px; }
+#mcp-secret { display: block; width: 100%; margin-top: 5px; }
+.mcp-grant-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; }

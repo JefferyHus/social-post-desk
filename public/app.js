@@ -1,4 +1,7 @@
-import { reportCsv, reportFilename, ga4ReportCsv, ga4ReportFilename } from "/report-csv.js";
+import { mountWorkspace } from "/project-workspace.js";
+import { mountOpportunities } from "/seo-opportunities-ui.js";
+import { reportCsv, reportFilename, ga4ReportCsv, ga4ReportFilename, gscReportCsv, gscReportFilename, ga4BuilderCsv } from "/report-csv.js";
+import { createPreviewGuard } from "/ga4-builder-state.js";
 
 const $ = (selector) => document.querySelector(selector);
 const state = {
@@ -12,6 +15,7 @@ const state = {
   request: 0,
   reportRequest: 0,
   demo: false,
+  gscRequest: 0, gscReport: null, gscError: null, gscLoading: false,
   ga4Request: 0,
   ga4Report: null,
   ga4Error: null,
@@ -348,12 +352,16 @@ async function loadReport() {
 }
 async function chooseProject(id) {
   const token = ++state.request;
+  state.gscRequest++; state.gscReport = null; state.gscError = null; state.gscLoading = false; $("#gsc-selection").hidden = true;
   state.ga4Request++;
+  resetBuilder();
   state.reportRequest++;
   state.ga4Report = null;
   state.ga4Error = null;
   state.ga4Loading = false;
   state.project = state.projects.find((p) => p.id === id) || null;
+  opportunities.projectChanged();
+  void workspace.refresh();
   state.selected = null;
   state.drafts = [];
   state.report = null;
@@ -364,7 +372,8 @@ async function chooseProject(id) {
   editDraft(null, { scroll: false });
   if (!state.project) return;
   const projectId = state.project.id;
-  if (!$("#analytics-view").hidden) void loadGa4Report();
+  void loadBuilderTemplates();
+  if (!$("#analytics-view").hidden) { void loadGa4Report(); void loadGscReport(); }
   try {
     const drafts = await api(endpoint("/drafts"));
     if (token === state.request && state.project?.id === projectId) {
@@ -384,11 +393,11 @@ async function start() {
   const params = new URLSearchParams(location.search),
     project = params.get("project"),
     result = params.get("linkedin"),
-    ga4Result = params.get("ga4");
-  if (result || ga4Result) {
+    ga4Result = params.get("ga4"), gscResult = params.get("gsc");
+  if (result || ga4Result || gscResult) {
     params.delete("project");
     params.delete("linkedin");
-    params.delete("ga4");
+    params.delete("ga4"); params.delete("gsc");
     history.replaceState(
       null,
       "",
@@ -405,6 +414,7 @@ async function start() {
   $("#app").hidden = !session.authenticated;
   if (session.authenticated) {
     await refreshProjects(project);
+    if (gscResult) { showView("analytics"); if (gscResult === "select") await loadGscSites(); else message("Search Console connection could not be completed.", true); }
     if (ga4Result) {
       showView("analytics");
       message(ga4Result === "connected" ? "Google Analytics connection completed." : "Google Analytics connection could not be completed.", ga4Result !== "connected");
@@ -436,12 +446,17 @@ async function logout() {
   await api("/api/logout", send("POST", {}));
   state.request++;
   state.reportRequest++;
+  state.gscRequest++; state.gscReport = null; state.gscError = null; state.gscLoading = false; $("#gsc-selection").hidden = true;
   state.ga4Request++;
+  resetBuilder();
   state.ga4Report = null;
   state.ga4Error = null;
   state.ga4Loading = false;
   state.projects = [];
   state.project = null;
+  opportunities.hide();
+  opportunities.projectChanged();
+  showView("publishing");
   state.selected = null;
   state.drafts = [];
   state.report = null;
@@ -463,8 +478,40 @@ function openProject(editing) {
   $("#project-dialog-title").textContent = editing ? "Project settings" : "New project";
   $("#project-name").value = editing ? state.project.name : "";
   $("#organization-id").value = editing ? state.project.organizationId || "" : "";
+  $("#mcp-secret").value = ""; $("#mcp-secret-container").hidden = true;
+  $("#mcp-grants").hidden = !editing || !state.project?.mcpEnabled;
   $("#project-dialog").showModal();
+  if (!$("#mcp-grants").hidden) void loadMcpGrants();
 }
+let mcpGrantsRequest = 0;
+async function loadMcpGrants() {
+  const id = state.project?.id, request = ++mcpGrantsRequest;
+  if (!id) return;
+  try {
+    const grants = await api(`/api/projects/${encodeURIComponent(id)}/mcp/grants`);
+    if (state.project?.id !== id || request !== mcpGrantsRequest || !$("#project-dialog").open) return;
+    const list = $("#mcp-grant-list"); list.replaceChildren();
+    if (!grants.length) list.append(el("p", "small-text", "No reporting grants."));
+    for (const grant of grants) {
+      const row = el("div", "mcp-grant-row");
+      row.append(el("span", "small-text", `Expires ${new Date(grant.expiresAt).toLocaleString()}`));
+      const revoke = el("button", "button outline small", "Revoke"); revoke.type = "button";
+      setButton(revoke, async () => {
+        await api(`/api/projects/${encodeURIComponent(id)}/mcp/grants/${encodeURIComponent(grant.id)}`, { method: "DELETE" });
+        if (state.project?.id === id) { await loadMcpGrants(); message("Reporting grant revoked."); }
+      });
+      row.append(revoke); list.append(row);
+    }
+  } catch (error) { if (state.project?.id === id && request === mcpGrantsRequest) showError(error); }
+}
+setButton($("#mcp-create"), async () => {
+  const id = state.project?.id; if (!id) return;
+  const grant = await api(`/api/projects/${encodeURIComponent(id)}/mcp/grants`, send("POST", { days: Number($("#mcp-days").value) }));
+  if (state.project?.id !== id || !$("#project-dialog").open) return;
+  $("#mcp-secret").value = grant.token; $("#mcp-secret-container").hidden = false;
+  await loadMcpGrants();
+});
+$("#project-dialog").addEventListener("close", () => { mcpGrantsRequest++; $("#mcp-secret").value = ""; $("#mcp-secret-container").hidden = true; });
 $("#new-project").addEventListener("click", () => openProject(false));
 $("#empty-add").addEventListener("click", () => openProject(false));
 $("#settings-open").addEventListener("click", () => openProject(true));
@@ -561,7 +608,17 @@ $("#publish").addEventListener("click", () => {
     (state.selected.linkUrl
       ? `\n\n${state.selected.linkTitle || ""}\n${state.selected.linkUrl}`
       : "");
+  $("#schedule-details").open = false;
+  $("#post-time").value = "";
   $("#publish-dialog").showModal();
+});
+$("#schedule-details").addEventListener("toggle", () => { $("#confirm-publish").hidden = $("#schedule-details").open; });
+setButton($("#confirm-schedule"), async () => {
+  if (!state.selected || !unchanged()) throw new Error("Save the current draft before scheduling.");
+  const id = state.project.id;
+  await api(endpoint("/calendar"),send("POST",{draftId:state.selected.id, revision:state.selected.revision, pageId:state.project.organizationId, time:$("#post-time").value.trim(), zone:$("#post-zone").value.trim()}));
+  $("#publish-dialog").close();
+  if (id===state.project?.id) {showView("reports"); message("Post scheduled.");}
 });
 setButton($("#confirm-publish"), async () => {
   if (!state.selected || !unchanged()) throw new Error("Save your changes before publishing.");
@@ -599,20 +656,28 @@ $("#export-report").addEventListener("click", () => {
 });
 $("#period").addEventListener("change", loadReport);
 function showView(view) {
-  const analytics = view === "analytics";
-  $("#publishing-view").hidden = analytics;
-  $("#connection-pill").hidden = analytics;
+  const analytics = view === "analytics", opView = view === "opportunities";
+  const reports = view === "reports";
+  $("#reports-view").hidden = !reports;
+  void workspace.refresh();
+  $("#publishing-view").hidden = analytics || opView || reports;
+  $("#connection-pill").hidden = analytics || opView || reports;
   $("#analytics-view").hidden = !analytics;
-  const active = $(analytics ? "#nav-analytics" : "#nav-overview");
+  $("#opportunities-view").hidden = !opView;
+  if (opView) opportunities.show(); else opportunities.hide();
+  const active = $(reports ? "#nav-reports" : opView ? "#nav-opportunities" : analytics ? "#nav-analytics" : "#nav-overview");
   for (const item of document.querySelectorAll(".nav-item")) {
     item.classList.toggle("active", item === active);
     item.removeAttribute("aria-current");
   }
   active.setAttribute("aria-current", "page");
   if (analytics && !state.ga4Loading && !state.ga4Report) void loadGa4Report();
-  if (analytics) window.scrollTo({ top: 0, behavior: "instant" });
+  if (analytics) void loadGscReport();
+  if (analytics || opView) window.scrollTo({ top: 0, behavior: "instant" });
 }
+$("#nav-reports").addEventListener("click", () => showView("reports"));
 $("#nav-analytics").addEventListener("click", () => showView("analytics"));
+$("#nav-opportunities").addEventListener("click", () => showView("opportunities"));
 $("#nav-overview").addEventListener("click", () => {
   showView("publishing");
   window.scrollTo({ top: 0, behavior: "instant" });
@@ -652,6 +717,7 @@ function renderGa4() {
   $("#ga-connect-form").hidden = connected || connection?.status === "unconfigured";
   $("#ga-disconnect").hidden = !connected;
   $("#ga-report-content").hidden = !connected;
+  $("#ga-builder").hidden = !connected;
   if (state.ga4FormProject !== project?.id) {
     $("#ga-property-id").value = connection?.propertyId || "";
     state.ga4FormProject = project?.id || null;
@@ -737,4 +803,284 @@ $("#ga-export").addEventListener("click", () => {
   } catch (error) { showError(error); }
 });
 
+
+function renderGsc() {
+  const project = state.project,
+    connection = project?.gsc,
+    connected = connection?.status === "connected",
+    report = state.gscReport;
+  $("#gsc-description").textContent = connected
+    ? `Connected to ${connection.siteUrl}`
+    : connection?.status === "unconfigured"
+      ? "Configure Google OAuth to connect."
+      : "Connect an authorized Search Console property.";
+  $("#gsc-connect").hidden = connected || connection?.status === "unconfigured";
+  $("#gsc-disconnect").hidden = !connected;
+  $("#gsc-content").hidden = !connected;
+  $("#gsc-export").disabled = !report;
+  $("#gsc-window").textContent = report
+    ? `${report.startDate} – ${report.endDate} · Pacific Time`
+    : "Finalized web search data";
+  $("#gsc-message").replaceChildren();
+  if (state.gscError)
+    $("#gsc-message").append(el("p", "warning", state.gscError));
+  if (state.gscLoading)
+    $("#gsc-message").append(el("p", "empty-state", "Loading Search Console…"));
+  for (const warning of report?.warnings || [])
+    $("#gsc-message").append(el("p", "warning", warning));
+  const fmt = (v) =>
+    typeof v === "number" && Number.isFinite(v)
+      ? v.toLocaleString(undefined, { maximumFractionDigits: 2 })
+      : "—";
+  const values = (x) => [
+    fmt(x?.clicks),
+    fmt(x?.impressions),
+    typeof x?.ctr === "number" ? `${fmt(x.ctr * 100)}%` : "—",
+    fmt(x?.position),
+  ];
+  $("#gsc-totals").replaceChildren(
+    ...["Clicks", "Impressions", "CTR", "Average position"].map((label, i) => {
+      const card = el("div", "metric");
+      card.append(
+        el("span", "metric-value", values(report?.totals)[i]),
+        el("span", "metric-label", label),
+      );
+      return card;
+    }),
+  );
+  const daily = report?.daily || [],
+    chart = $("#gsc-chart"),
+    dates = $("#gsc-chart-dates");
+  chart.replaceChildren();
+  dates.replaceChildren();
+  if (daily.length > 1)
+    dates.append(
+      el("span", "", daily[0].date),
+      el("span", "", daily.at(-1).date),
+    );
+  const max = Math.max(
+    0,
+    ...daily.map((d) => (typeof d.clicks === "number" ? d.clicks : 0)),
+  );
+  for (const d of daily) {
+    const bar = el("div", "ga-bar"),
+      value = typeof d.clicks === "number" ? d.clicks : null,
+      fill = el(
+        "span",
+        value === null ? "ga-bar-fill unavailable" : "ga-bar-fill",
+      );
+    bar.title = `${d.date}: ${value === null ? "unavailable" : fmt(value)} clicks`;
+    if (value !== null)
+      fill.style.height = `${max > 0 ? Math.max(1, (value / max) * 100) : 1}%`;
+    bar.append(fill);
+    chart.append(bar);
+  }
+  if (!daily.length)
+    chart.append(el("p", "empty-state", "No daily data returned."));
+  renderTable(
+    $("#gsc-daily"),
+    ["Date", "Clicks", "Impressions", "CTR", "Position"],
+    (report?.daily || []).map((x) => [x.date, ...values(x)]),
+  );
+  renderTable(
+    $("#gsc-queries"),
+    ["Query", "Clicks", "Impressions", "CTR", "Position"],
+    (report?.queries || []).map((x) => [x.query, ...values(x)]),
+  );
+  renderTable(
+    $("#gsc-pages"),
+    ["Page", "Clicks", "Impressions", "CTR", "Position"],
+    (report?.pages || []).map((x) => [x.page, ...values(x)]),
+  );
+}
+async function loadGscReport() {
+  const id = state.project?.id,
+    seq = ++state.gscRequest;
+  state.gscReport = null;
+  state.gscError = null;
+  state.gscLoading = state.project?.gsc?.status === "connected";
+  renderGsc();
+  if (!id || state.project?.gsc?.status !== "connected") return;
+  try {
+    const result = await api(
+      `/api/projects/${encodeURIComponent(id)}/gsc/report?days=${encodeURIComponent($("#gsc-period").value)}`,
+    );
+    if (state.project?.id === id && seq === state.gscRequest)
+      state.gscReport = result;
+  } catch (e) {
+    if (state.project?.id === id && seq === state.gscRequest)
+      state.gscError = `Search Console unavailable: ${e.message}`;
+  } finally {
+    if (state.project?.id === id && seq === state.gscRequest) {
+      state.gscLoading = false;
+      renderGsc();
+    }
+  }
+}
+async function loadGscSites() {
+  const id = state.project?.id;
+  if (!id) return;
+  try {
+    const data = await api(`/api/projects/${encodeURIComponent(id)}/gsc/sites`);
+    if (state.project?.id !== id) return;
+    const select = $("#gsc-sites");
+    select.replaceChildren();
+    for (const site of data.sites) {
+      const option = el(
+        "option",
+        "",
+        `${site.siteUrl} (${site.permissionLevel})`,
+      );
+      option.value = site.siteUrl;
+      select.append(option);
+    }
+    $("#gsc-selection").hidden = false;
+    if (!data.sites.length)
+      message("No authorized Search Console properties were found.", true);
+  } catch (e) {
+    showError(e);
+  }
+}
+setButton($("#gsc-connect"), async () => {
+  const id = state.project?.id;
+  if (!id) return;
+  const data = await api(
+    `/api/projects/${encodeURIComponent(id)}/gsc/connect`,
+    send("POST", {}),
+  );
+  if (state.project?.id !== id) return;
+  const u = new URL(data.authorizeUrl);
+  const valid = state.demo
+    ? u.origin === location.origin &&
+      u.pathname === "/oauth/google/search-console/callback"
+    : u.origin === "https://accounts.google.com" &&
+      u.pathname === "/o/oauth2/v2/auth";
+  if (!valid || u.username || u.password)
+    throw new Error("Invalid authorization URL.");
+  location.assign(u.href);
+});
+$("#gsc-select-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const id = state.project?.id;
+  if (!id) return;
+  try {
+    await api(
+      `/api/projects/${encodeURIComponent(id)}/gsc/select`,
+      send("POST", { siteUrl: $("#gsc-sites").value }),
+    );
+    if (state.project?.id === id) {
+      $("#gsc-selection").hidden = true;
+      await refreshProjects(id);
+      await loadGscReport();
+      message("Search Console connected.");
+    }
+  } catch (e) {
+    showError(e);
+  }
+});
+setButton($("#gsc-disconnect"), async () => {
+  const id = state.project?.id;
+  if (!id || !window.confirm("Disconnect Search Console?")) return;
+  await api(`/api/projects/${encodeURIComponent(id)}/gsc/connection`, {
+    method: "DELETE",
+  });
+  if (state.project?.id === id) {
+    await refreshProjects(id);
+    renderGsc();
+  }
+});
+$("#gsc-period").addEventListener("change", loadGscReport);
+$("#gsc-export").addEventListener("click", () => {
+  if (!state.project || !state.gscReport) return;
+  const url = URL.createObjectURL(
+    new Blob([gscReportCsv(state.project, state.gscReport)], {
+      type: "text/csv;charset=utf-8",
+    }),
+  );
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = gscReportFilename(state.project.name, state.gscReport.days);
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
+const opportunities = mountOpportunities({ api, project: () => state.project, showError });
+// Builder state is invalidated whenever the project or selected fields change.
+const builder = { guard: createPreviewGuard(), templatesRequest: 0, templates: [], report: null };
+const builderLabels = { activeUsers: "Active users", sessions: "Sessions", screenPageViews: "Views", keyEvents: "Key events" };
+const builderAllowed = { none: Object.keys(builderLabels), channel: ["sessions", "keyEvents"], sourceMedium: ["sessions", "keyEvents"], campaign: ["sessions", "keyEvents"], page: ["screenPageViews"] };
+function resetBuilder() {
+  builder.guard.invalidate(); builder.templatesRequest++; builder.templates = []; builder.report = null;
+  $("#builder-export").disabled = true; $("#builder-status").replaceChildren(); $("#builder-result").replaceChildren();
+  $("#builder-saved").replaceChildren(new Option("Choose a saved report", ""));
+}
+function invalidateBuilder() { builder.guard.invalidate(); builder.report = null; $("#builder-export").disabled = true; $("#builder-status").replaceChildren(); $("#builder-result").replaceChildren(); }
+function builderCompatibility() {
+  const allowed = builderAllowed[$("#builder-breakdown").value];
+  for (const field of document.querySelectorAll('[name="builder-metric"]')) { field.disabled = !allowed.includes(field.value); if (field.disabled) field.checked = false; }
+  if (!document.querySelector('[name="builder-metric"]:checked')) document.querySelector(`[name="builder-metric"][value="${allowed[0]}"]`).checked = true;
+  $("#builder-dates").hidden = $("#builder-period").value !== "custom";
+}
+function builderSpec() {
+  const period = $("#builder-period").value;
+  return { breakdown: $("#builder-breakdown").value, metrics: [...document.querySelectorAll('[name="builder-metric"]:checked')].map(x => x.value), dateRule: period === "custom" ? { kind: "custom", startDate: $("#builder-start").value, endDate: $("#builder-end").value } : { kind: "preset", days: Number(period) } };
+}
+async function loadBuilderTemplates(selected = "") {
+  const id = state.project?.id, request = ++builder.templatesRequest;
+  if (!id) return;
+  try {
+    const templates = await api(`/api/projects/${encodeURIComponent(id)}/ga4/templates`);
+    if (state.project?.id !== id || request !== builder.templatesRequest) return;
+    builder.templates = templates; $("#builder-saved").replaceChildren(new Option("Choose a saved report", ""));
+    for (const template of templates) $("#builder-saved").append(new Option(template.name, template.id));
+    $("#builder-saved").value = selected;
+  } catch (error) { if (state.project?.id === id && request === builder.templatesRequest) showError(error); }
+}
+$("#builder-form").addEventListener("change", () => { builderCompatibility(); invalidateBuilder(); });
+$("#builder-form").addEventListener("submit", async event => {
+  event.preventDefault(); const id = state.project?.id, request = builder.guard.begin(id);
+  if (!id) return;
+  builder.report = null; $("#builder-export").disabled = true; $("#builder-result").replaceChildren(); $("#builder-status").textContent = "Loading report…";
+  try {
+    const report = await api(`/api/projects/${encodeURIComponent(id)}/ga4/custom-report`, send("POST", { spec: builderSpec() }));
+    if (!builder.guard.current(request, state.project?.id)) return;
+    builder.report = report; $("#builder-export").disabled = false;
+    const status = $("#builder-status"); status.replaceChildren(el("p", "section-note", `${report.startDate} to ${report.endDate} · ${report.timezone}`));
+    for (const warning of report.warnings) status.append(el("p", "warning", warning));
+    renderTable($("#builder-result"), ["Breakdown", ...report.metrics.map(m => builderLabels[m])], report.rows.map(row => [row.dimension ?? (report.breakdown === "none" ? "Total" : "Unavailable"), ...report.metrics.map(m => metricText(row.metrics[m]))]));
+    if (!report.rows.length) $("#builder-result").append(el("p", "empty-state", "No data returned."));
+  } catch (error) { if (builder.guard.current(request, state.project?.id)) $("#builder-status").textContent = `Report unavailable: ${error.message}`; }
+});
+$("#builder-export").addEventListener("click", () => {
+  if (!state.project || !builder.report) return;
+  const url = URL.createObjectURL(new Blob([ga4BuilderCsv(state.project, builder.report)], { type: "text/csv;charset=utf-8" }));
+  const link = document.createElement("a"); link.href = url; link.download = "ga4-custom-report.csv"; document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+setButton($("#builder-save"), async () => {
+  const id = state.project?.id; if (!id) return;
+  const template = await api(`/api/projects/${encodeURIComponent(id)}/ga4/templates`, send("POST", { name: $("#builder-name").value, spec: builderSpec() }));
+  if (state.project?.id === id) { await loadBuilderTemplates(template.id); message("Report template saved."); }
+});
+$("#builder-load").addEventListener("click", () => {
+  const template = builder.templates.find(t => t.id === $("#builder-saved").value); if (!template) return;
+  const { spec } = template; $("#builder-name").value = template.name; $("#builder-breakdown").value = spec.breakdown;
+  $("#builder-period").value = spec.dateRule.kind === "preset" ? String(spec.dateRule.days) : "custom";
+  $("#builder-start").value = spec.dateRule.startDate || ""; $("#builder-end").value = spec.dateRule.endDate || "";
+  for (const field of document.querySelectorAll('[name="builder-metric"]')) field.checked = spec.metrics.includes(field.value);
+  builderCompatibility(); invalidateBuilder();
+});
+setButton($("#builder-rename"), async () => {
+  const id = state.project?.id, template = $("#builder-saved").value; if (!id || !template) return;
+  await api(`/api/projects/${encodeURIComponent(id)}/ga4/templates/${encodeURIComponent(template)}`, send("PATCH", { name: $("#builder-name").value }));
+  if (state.project?.id === id) { await loadBuilderTemplates(template); message("Report template renamed."); }
+});
+setButton($("#builder-delete"), async () => {
+  const id = state.project?.id, template = $("#builder-saved").value; if (!id || !template || !window.confirm("Delete this saved report template?")) return;
+  await api(`/api/projects/${encodeURIComponent(id)}/ga4/templates/${encodeURIComponent(template)}`, { method: "DELETE" });
+  if (state.project?.id === id) { await loadBuilderTemplates(); message("Report template deleted."); }
+});
+
+const workspace = mountWorkspace({api,project:()=>state.project,el,renderTable,setButton,message,showError,refreshProjects});
 start().catch(showError);

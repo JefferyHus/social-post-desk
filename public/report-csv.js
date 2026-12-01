@@ -6,7 +6,7 @@ const HEADERS = [
 ];
 
 // Spreadsheet applications may evaluate text after whitespace or control characters.
-function csvCell(value) {
+export function csvCell(value) {
   if (value === null || value === undefined) return '""';
   let text = String(value);
   if (typeof value !== "number" && (/^[\t\r\n]/.test(text) || /^[\s\u0000-\u001f\u007f]*[=+\-@]/u.test(text))) {
@@ -65,4 +65,31 @@ export function ga4ReportCsv(project, report) {
 export function ga4ReportFilename(name, days) {
   const safeName = reportFilename(name, {}).replace(/^social-report-/, "").replace(/-report\.csv$/, "");
   return `ga4-report-${safeName}-${[7, 28, 90].includes(days) ? days : "unknown"}-days.csv`;
+}
+
+/** Search Console rows are limited by Google and exported without inventing zeros. */
+export function gscReportCsv(project, report) {
+  if (!project || !report) throw new Error("A loaded report and project are required.");
+  const rows = [["project","site","start_date_pacific","end_date_pacific","scope","dimension","clicks","impressions","ctr","position","warnings"]];
+  const add = (scope, dimension, m) => rows.push([project.name,project.gsc?.siteUrl,report.startDate,report.endDate,scope,dimension,m?.clicks,m?.impressions,m?.ctr,m?.position,scope === "totals" ? (report.warnings || []).join("\n") : ""]);
+  add("totals",null,report.totals);
+  for (const d of report.daily || []) add("daily",d.date,d);
+  for (const q of report.queries || []) add("query",q.query,q);
+  for (const p of report.pages || []) add("page",p.page,p);
+  return `\uFEFF${rows.map(row => row.map(csvCell).join(",")).join("\r\n")}\r\n`;
+}
+export function gscReportFilename(name, days) {
+  return `search-${reportFilename(name, {}).replace(/^social-report-/, "").replace(/-report\.csv$/, "")}-${[7,28,90].includes(days) ? days : "unknown"}-days.csv`;
+}
+
+/** Export exactly the displayed builder rows; metadata accompanies each data row. */
+export function ga4BuilderCsv(project, report) {
+  if (!project || !report) throw new Error("A loaded report and project are required.");
+  const headers = ["project", "start_date", "end_date", "timezone", "breakdown", "dimension", ...report.metrics, "warnings"];
+  const meta = [project.name, report.startDate, report.endDate, report.timezone, report.breakdown];
+  const warnings = (report.warnings || []).join("\n");
+  const rows = (report.rows || []).map(row => [...meta, row.dimension ?? (report.breakdown === "none" ? "Total" : "Unavailable"), ...report.metrics.map(m => row.metrics?.[m] ?? null), warnings]);
+  // An empty preview exports a metadata row, clearly identified as no data.
+  if (!rows.length) rows.push([...meta, "No data", ...report.metrics.map(() => null), warnings]);
+  return `\uFEFF${[headers, ...rows].map(row => row.map(csvCell).join(",")).join("\r\n")}\r\n`;
 }

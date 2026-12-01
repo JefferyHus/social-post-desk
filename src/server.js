@@ -2,9 +2,12 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
+import { createAds } from "./google-ads.js";
+import { projectReport, projectCsv, sources } from "./project-report.js";
 import { loadConfig } from "./config.js";
 import { createLinkedIn, LinkedInError } from "./linkedin.js";
 import { openStore, StoreError } from "./store.js";
+import { validateSpec, ReportValidationError } from "./ga4-builder.js";
 
 class RequestError extends Error {
   constructor(status, message) {
@@ -23,8 +26,12 @@ const draftRoute = new RegExp(`^drafts/${uuidPath}(?:/(publish|reconcile))?$`);
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
   ["/styles.css", ["styles.css", "text/css; charset=utf-8"]],
+  ["/project-workspace.js", ["project-workspace.js", "text/javascript; charset=utf-8"]],
   ["/app.js", ["app.js", "text/javascript; charset=utf-8"]],
   ["/report-csv.js", ["report-csv.js", "text/javascript; charset=utf-8"]],
+  ["/seo-opportunities.js", ["seo-opportunities.js", "text/javascript; charset=utf-8"]],
+  ["/seo-opportunities-ui.js", ["seo-opportunities-ui.js", "text/javascript; charset=utf-8"]],
+  ["/ga4-builder-state.js", ["ga4-builder-state.js", "text/javascript; charset=utf-8"]],
   ["/brand-mark.png", ["brand-mark.png", "image/png"]],
 ]);
 
@@ -155,11 +162,14 @@ function providerMessage(error) {
   }
 }
 
-export function createApp({ config, store, linkedin, ga4 = null, now = Date.now }) {
+export function createApp({ config, store, linkedin, ga4 = null, gsc = null, ads = null, now = Date.now }) {
   const sessions = new Map();
   const connectionRequests = new Map();
   const ga4Requests = new Map();
+  const adsVerifications = new Map();
   const ga4States = new Map();
+  const gscRequests = new Map();
+  const gscStates = new Map();
   const loginAttempts = new Map();
   const reports = new Map();
   const password = hash(config.password);
@@ -220,7 +230,10 @@ export function createApp({ config, store, linkedin, ga4 = null, now = Date.now 
   function projectView(project) {
     return {
       ...project,
+      ads: {enabled:Boolean(ads), customer:store.adsCustomer(project.id)},
+      mcpEnabled: Boolean(config.mcpPort),
       connection: linkedin ? project.connection : "unconfigured",
+      gsc: { status: !gsc ? "unconfigured" : store.getGscConnection(project.id) ? "connected" : "disconnected", siteUrl: store.getGscConnection(project.id)?.siteUrl ?? null },
       ga4: { status: !ga4 ? "unconfigured" : store.getGa4Connection(project.id) ? "connected" : "disconnected",
         propertyId: store.getGa4Connection(project.id)?.propertyId ?? null },
     };
@@ -249,7 +262,10 @@ export function createApp({ config, store, linkedin, ga4 = null, now = Date.now 
     const key = `${project.id}:${days}`;
     const cached = reports.get(key);
     if (cached && cached.expires > now()) return cached.result;
-    const result = provider.report(token, project.organizationId, days).catch((error) => {
+    const result = provider.report(token, project.organizationId, days).then(report => {
+      if (reports.get(key)?.result !== result) throw new RequestError(409, "LinkedIn connection changed. Reload the report.");
+      return report;
+    }).catch((error) => {
       if (reports.get(key)?.result === result) reports.delete(key);
       throw error;
     });
@@ -278,12 +294,12 @@ export function createApp({ config, store, linkedin, ga4 = null, now = Date.now 
     }
   }
 
-  async function ga4Report(projectId, days) {
+  async function ga4Report(projectId, days, customSpec = null, aggregate = false) {
     if (!ga4) throw new RequestError(409, "Set up Google Analytics first.");
     const connection = store.getGa4Connection(projectId);
     if (!connection) throw new RequestError(409, "Connect a Google Analytics property first.");
     const state = ga4State(projectId);
-    const cached = state.reports.get(days);
+    const cached = customSpec || aggregate ? null : state.reports.get(days);
     if (cached && cached.expires > now()) return cached.promise;
     const promise = (async () => {
       try {
@@ -301,16 +317,129 @@ export function createApp({ config, store, linkedin, ga4 = null, now = Date.now 
           await state.refresh;
         }
         assertGa4Current(projectId, state, connection.propertyId);
-        const report = await ga4.report(state.token, connection.propertyId, days);
+        const report = customSpec ? await ga4.customReport(state.token, connection.propertyId, customSpec) : aggregate ? await ga4.aggregateReport(state.token, connection.propertyId, days) : await ga4.report(state.token, connection.propertyId, days);
         assertGa4Current(projectId, state, connection.propertyId);
         return report;
       } catch (error) {
         if (error instanceof RequestError) throw error;
+        if (error instanceof ReportValidationError) throw new RequestError(400, error.message);
+        if (error.status === 429) throw new RequestError(429, "Google Analytics rate limit reached.");
         throw new RequestError(502, "Google Analytics report is unavailable. Check the connection and permissions.");
       }
     })();
+    if (!customSpec && !aggregate) {
+      state.reports.set(days, { promise, expires: now() + minute });
+      promise.catch(() => { if (state.reports.get(days)?.promise === promise) state.reports.delete(days); });
+    }
+    return promise;
+  }
+
+  function invalidateGsc(projectId) {
+    gscStates.delete(projectId);
+    gscRequests.delete(projectId);
+  }
+
+  function gscState(projectId) {
+    let state = gscStates.get(projectId);
+    if (!state) {
+      if (gscStates.size >= 128)
+        gscStates.delete(gscStates.keys().next().value);
+      state = {
+        token: null,
+        tokenExpires: 0,
+        refresh: null,
+        reports: new Map(),
+      };
+      gscStates.set(projectId, state);
+    }
+    return state;
+  }
+
+  function assertGscCurrent(projectId, state, siteUrl) {
+    if (
+      gscStates.get(projectId) !== state ||
+      store.getGscConnection(projectId)?.siteUrl !== siteUrl
+    ) {
+      throw new RequestError(
+        409,
+        "Search Console connection changed. Try again.",
+      );
+    }
+  }
+
+  async function gscToken(projectId) {
+    if (!gsc) throw new RequestError(409, "Set up Search Console first.");
+    const connection = store.getGscConnection(projectId);
+    if (!connection)
+      throw new RequestError(409, "Connect a Search Console property first.");
+    const state = gscState(projectId);
+    if (!state.token || state.tokenExpires <= now() + 30_000) {
+      if (!state.refresh) {
+        const refreshToken = store.getGscRefreshToken(projectId);
+        if (!refreshToken)
+          throw new RequestError(
+            409,
+            "Connect a Search Console property first.",
+          );
+        state.refresh = gsc
+          .refresh(refreshToken)
+          .then((token) => {
+            assertGscCurrent(projectId, state, connection.siteUrl);
+            if (
+              typeof token.accessToken !== "string" ||
+              !token.accessToken ||
+              !Number.isFinite(Date.parse(token.expiresAt)) ||
+              Date.parse(token.expiresAt) <= now()
+            )
+              throw new Error("Invalid Google credentials");
+            state.token = token.accessToken;
+            state.tokenExpires = Date.parse(token.expiresAt);
+          })
+          .finally(() => {
+            state.refresh = null;
+          });
+      }
+      await state.refresh;
+    }
+    assertGscCurrent(projectId, state, connection.siteUrl);
+    return { state, siteUrl: connection.siteUrl, accessToken: state.token };
+  }
+
+  async function gscReport(projectId, days) {
+    if (!gsc) throw new RequestError(409, "Set up Search Console first.");
+    if (!store.getGscConnection(projectId))
+      throw new RequestError(409, "Connect a Search Console property first.");
+    const state = gscState(projectId),
+      cached = state.reports.get(days);
+    if (cached && cached.expires > now()) return cached.promise;
+    const promise = (async () => {
+      try {
+        const credentials = await gscToken(projectId);
+        if (credentials.state !== state)
+          throw new RequestError(
+            409,
+            "Search Console connection changed. Try again.",
+          );
+        const report = await gsc.report(
+          credentials.accessToken,
+          credentials.siteUrl,
+          days,
+        );
+        assertGscCurrent(projectId, state, credentials.siteUrl);
+        return report;
+      } catch (error) {
+        if (error instanceof RequestError) throw error;
+        throw new RequestError(
+          error.status === 429 ? 429 : 502,
+          error.status === 429 ? "Search Console rate limit reached. Try again later." : "Search Console report is unavailable. Check the connection and permissions.",
+        );
+      }
+    })();
     state.reports.set(days, { promise, expires: now() + minute });
-    promise.catch(() => { if (state.reports.get(days)?.promise === promise) state.reports.delete(days); });
+    promise.catch(() => {
+      if (state.reports.get(days)?.promise === promise)
+        state.reports.delete(days);
+    });
     return promise;
   }
 
@@ -335,6 +464,57 @@ export function createApp({ config, store, linkedin, ga4 = null, now = Date.now 
       return redirect(response, `${target}connected`);
     } catch { return redirect(response, `${target}error`); }
     finally { if (ga4Requests.get(pending.projectId) === pending) ga4Requests.delete(pending.projectId); }
+  }
+
+  async function searchConsoleCallback(url, response, auth) {
+    const { key, session } = auth,
+      pending = session.gscoauth,
+      state = url.searchParams.get("state");
+    if (
+      !pending ||
+      pending.expires <= now() ||
+      typeof state !== "string" ||
+      pending.stateKey !== keyOf(state) ||
+      gscRequests.get(pending.projectId) !== pending
+    )
+      throw new RequestError(
+        400,
+        "This Search Console connection request expired. Start again.",
+      );
+    session.gscoauth = null;
+    const target = `/?project=${pending.projectId}&gsc=`;
+    try {
+      const code = url.searchParams.get("code");
+      if (!gsc || url.searchParams.has("error") || !code || code.length > 2048)
+        throw new Error();
+      const creds = await gsc.exchangeCode({
+        code,
+        verifier: pending.verifier,
+      });
+      if (
+        !creds?.accessToken ||
+        !creds.refreshToken ||
+        !Number.isFinite(Date.parse(creds.expiresAt)) ||
+        Date.parse(creds.expiresAt) <= now()
+      )
+        throw new Error();
+      const sites = await gsc.listSites(creds.accessToken);
+      if (
+        sessions.get(key) !== session ||
+        session.expires <= now() ||
+        pending.expires <= now() ||
+        gscRequests.get(pending.projectId) !== pending
+      )
+        throw new Error();
+      pending.refreshToken = creds.refreshToken;
+      pending.sites = sites;
+      session.gscselection = pending;
+      return redirect(response, `${target}select`);
+    } catch {
+      if (gscRequests.get(pending.projectId) === pending)
+        gscRequests.delete(pending.projectId);
+      return redirect(response, `${target}error`);
+    }
   }
 
   async function oauthCallback(url, response, auth) {
@@ -389,6 +569,11 @@ export function createApp({ config, store, linkedin, ga4 = null, now = Date.now 
   async function publish(project, draftId, revision, response) {
     const { provider, token } = useCredentials(project.id);
     const draft = store.claimPublish(project.id, draftId, revision);
+    return send(response, 200, await sendClaimed(project, draft, provider, token));
+  }
+
+  async function sendClaimed(project, draft, provider, token) {
+    const draftId = draft.id;
     let published;
     try {
       published = await provider.publish(token, project.organizationId, draft);
@@ -401,7 +586,7 @@ export function createApp({ config, store, linkedin, ga4 = null, now = Date.now 
         status: uncertain ? "needs_review" : "draft",
         error: message,
       });
-      return send(response, 200, current);
+      return current;
     }
     const current = store.finishPublish(project.id, draftId, draft.revision, {
       status: "published",
@@ -409,7 +594,7 @@ export function createApp({ config, store, linkedin, ga4 = null, now = Date.now 
       publishedAt: new Date(now()).toISOString(),
     });
     clearReports(project.id);
-    return send(response, 200, current);
+    return current;
   }
 
   async function reconcile(project, draftId, response) {
@@ -443,13 +628,176 @@ export function createApp({ config, store, linkedin, ga4 = null, now = Date.now 
     return send(response, 200, current);
   }
 
+  async function combined(project, days, selected = sources) {
+    if (![7, 28, 90].includes(days)) throw new RequestError(400, "Choose 7, 28 or 90 days.");
+    const report = await projectReport(projectView(project), days, selected, {
+      ga4: () => ga4Report(project.id, days),
+      gsc: () => gscReport(project.id, days),
+      linkedin: () => loadReport(project, days),
+    });
+    return { ...report, csv: projectCsv(report) };
+  }
+
   async function projectRequest(request, response, url, session, projectId, tail) {
     const project = store.getProject(projectId);
     const method = request.method;
+    if (tail === "calendar" && method === "GET") return send(response,200,store.calendar(projectId));
+    if (tail === "calendar" && method === "POST") {
+      useCredentials(projectId);
+      const input=await readJson(request);
+      return send(response,201,store.schedulePost(projectId,input.draftId,input,now()));
+    }
+    if (tail === "schedules" && method === "GET") return send(response,200,{schedules:store.schedules(projectId),history:store.history(projectId)});
+    if (tail === "schedules" && method === "POST") return send(response,201,store.createSchedule(projectId,await readJson(request),now()));
+    const item=tail?.match(new RegExp(`^(calendar|schedules|snapshots)/${uuidPath}$`));
+    if (item) {
+      const [,kind,id]=item;
+      if (kind==="snapshots" && method==="GET") return send(response,200,store.snapshot(projectId,id));
+      if (kind==="calendar" && method==="DELETE") store.cancelPost(projectId,id);
+      else if (kind==="calendar" && method==="PATCH") store.movePost(projectId,id,await readJson(request),now());
+      else if (kind==="schedules" && method==="DELETE") store.removeSchedule(projectId,id);
+      else if (kind==="schedules" && method==="PATCH") store.pauseSchedule(projectId,id,(await readJson(request)).paused,now());
+      else throw new RequestError(404,"Not found.");
+      return send(response,200,{updated:true});
+    }
+    if (tail === "ads/connection" && method === "DELETE") {
+      adsVerifications.delete(projectId);
+      store.setAdsCustomer(projectId,null);
+      return send(response,200,{disconnected:true});
+    }
+    if (tail?.startsWith("ads/")) {
+      if (!ads) throw new RequestError(409,"Configure Google Ads credentials on the server.");
+      if (tail==="ads/connection" && method==="POST") {
+        const {customer}=await readJson(request);
+        const attempt = Symbol();
+        adsVerifications.set(projectId, attempt);
+        try {
+          const account = await ads.verify(customer);
+          if (adsVerifications.get(projectId) !== attempt) throw new RequestError(409, "The customer selection changed. Try again.");
+          store.setAdsCustomer(projectId,account.customer);
+          return send(response,200,account);
+        } finally {
+          if (adsVerifications.get(projectId) === attempt) adsVerifications.delete(projectId);
+        }
+      }
+      if (tail==="ads/report" && method==="GET") {
+        const customer=store.adsCustomer(projectId);
+        if (!customer) throw new RequestError(409,"Connect a Google Ads customer.");
+        const report=await ads.report(customer,url.searchParams.get("start"),url.searchParams.get("end"));
+        if(store.adsCustomer(projectId)!==customer) throw new RequestError(409,"Customer changed. Reload the report.");
+        return send(response,200,report);
+      }
+    }
+    if (tail === "project-report" && method === "GET") return send(response, 200, await combined(project, Number(url.searchParams.get("days") ?? 28)));
     if (!tail && method === "PATCH") {
       const input = projectInput(await readJson(request), project);
       const updated = store.updateProject(projectId, input);
       return send(response, 200, projectView(updated));
+    }
+    if (tail === "gsc/connect" && method === "POST") {
+      await readJson(request);
+      if (!gsc) throw new RequestError(409, "Set up Search Console first.");
+      for (const [id, pending] of gscRequests)
+        if (pending.expires <= now()) gscRequests.delete(id);
+      if (gscRequests.size >= 128 && !gscRequests.has(projectId))
+        throw new RequestError(429, "Too many connection requests.");
+      const state = newToken(),
+        verifier = newToken();
+      const pending = {
+        projectId,
+        stateKey: keyOf(state),
+        verifier,
+        expires: now() + oauthLifetime,
+      };
+      session.gscoauth = pending;
+      session.gscselection = null;
+      gscRequests.set(projectId, pending);
+      return send(response, 200, {
+        authorizeUrl: gsc.authorizeUrl({
+          state,
+          challenge: hash(verifier).toString("base64url"),
+        }),
+      });
+    }
+    if (tail === "gsc/sites" && method === "GET") {
+      const pending = session.gscselection;
+      if (
+        !pending ||
+        pending.projectId !== projectId ||
+        pending.expires <= now() ||
+        gscRequests.get(projectId) !== pending
+      )
+        throw new RequestError(
+          409,
+          "Connect Search Console again to select a property.",
+        );
+      return send(response, 200, { sites: pending.sites });
+    }
+    if (tail === "gsc/select" && method === "POST") {
+      const body = await readJson(request),
+        pending = session.gscselection;
+      if (
+        !pending ||
+        pending.projectId !== projectId ||
+        pending.expires <= now() ||
+        gscRequests.get(projectId) !== pending ||
+        !pending.sites.some((site) => site.siteUrl === body.siteUrl)
+      )
+        throw new RequestError(
+          409,
+          "Select an authorized Search Console property.",
+        );
+      store.setGscConnection(projectId, {
+        siteUrl: body.siteUrl,
+        refreshToken: pending.refreshToken,
+      });
+      session.gscselection = null;
+      invalidateGsc(projectId);
+      return send(response, 200, projectView(store.getProject(projectId)));
+    }
+    if (tail === "gsc/connection" && method === "DELETE") {
+      store.disconnectGsc(projectId);
+      invalidateGsc(projectId);
+      if (session.gscoauth?.projectId === projectId) session.gscoauth = null;
+      if (session.gscselection?.projectId === projectId)
+        session.gscselection = null;
+      return send(response, 200, projectView(store.getProject(projectId)));
+    }
+    if (tail === "gsc/opportunities" && method === "GET") {
+      const days = Number(url.searchParams.get("days") ?? "28");
+      if (![7, 28, 90].includes(days)) throw new RequestError(400, "Choose 7, 28 or 90 days.");
+      try {
+        const credentials = await gscToken(projectId);
+        const result = await gsc.opportunities(credentials.accessToken, credentials.siteUrl, days);
+        assertGscCurrent(projectId, credentials.state, credentials.siteUrl);
+        return send(response, 200, result);
+      } catch (error) {
+        if (error instanceof RequestError) throw error;
+        throw new RequestError(502, "Search Console opportunities are unavailable. Check the connection and permissions.");
+      }
+    }
+    if (tail === "gsc/report" && method === "GET") {
+      const days = Number(url.searchParams.get("days") ?? "28");
+      if (![7, 28, 90].includes(days))
+        throw new RequestError(400, "Choose 7, 28 or 90 days.");
+      return send(response, 200, await gscReport(projectId, days));
+    }
+    if (tail === "mcp/grants" && method === "GET") {
+      if (!config.mcpPort) throw new RequestError(404, "Not found.");
+      return send(response, 200, store.listMcpGrants(projectId));
+    }
+    if (tail === "mcp/grants" && method === "POST") {
+      if (!config.mcpPort) throw new RequestError(404, "Not found.");
+      const body = await readJson(request);
+      if (![1, 7, 30].includes(body.days)) throw new RequestError(400, "Choose a 1, 7 or 30 day grant.");
+      const token = newToken(), createdAt = now();
+      const grant = store.createMcpGrant(projectId, keyOf(token), createdAt, createdAt + body.days * 86400000);
+      return send(response, 201, { ...grant, token });
+    }
+    const mcpGrant = tail?.match(new RegExp(`^mcp/grants/${uuidPath}$`));
+    if (mcpGrant && method === "DELETE") {
+      if (!config.mcpPort) throw new RequestError(404, "Not found.");
+      store.revokeMcpGrant(projectId, mcpGrant[1]); return send(response, 200, { revoked: true });
     }
     if (tail === "ga4/connect" && method === "POST") {
       const body = await readJson(request);
@@ -468,6 +816,25 @@ export function createApp({ config, store, linkedin, ga4 = null, now = Date.now 
       invalidateGa4(projectId);
       if (session.ga4oauth?.projectId === projectId) session.ga4oauth = null;
       return send(response, 200, projectView(store.getProject(projectId)));
+    }
+    if (tail === "ga4/templates" && method === "GET") return send(response, 200, store.listGa4Templates(projectId));
+    if (tail === "ga4/templates" && method === "POST") {
+      const body = await readJson(request);
+      if (typeof body.name !== "string" || !body.name.trim() || body.name.trim().length > 80) throw new RequestError(400, "Enter a report name of up to 80 characters.");
+      let spec; try { spec = validateSpec(body.spec); } catch (error) { if (error instanceof ReportValidationError) throw new RequestError(400, error.message); throw error; }
+      return send(response, 201, store.createGa4Template(projectId, body.name.trim(), spec));
+    }
+    const templateMatch = tail?.match(new RegExp(`^ga4/templates/${uuidPath}$`));
+    if (templateMatch && method === "PATCH") {
+      const body = await readJson(request);
+      if (typeof body.name !== "string" || !body.name.trim() || body.name.trim().length > 80) throw new RequestError(400, "Enter a report name of up to 80 characters.");
+      return send(response, 200, store.renameGa4Template(projectId, templateMatch[1], body.name.trim()));
+    }
+    if (templateMatch && method === "DELETE") { store.deleteGa4Template(projectId, templateMatch[1]); return send(response, 200, { deleted: true }); }
+    if (tail === "ga4/custom-report" && method === "POST") {
+      const body = await readJson(request);
+      let spec; try { spec = validateSpec(body.spec); } catch (error) { if (error instanceof ReportValidationError) throw new RequestError(400, error.message); throw error; }
+      return send(response, 200, await ga4Report(projectId, null, spec));
     }
     if (tail === "ga4/report" && method === "GET") {
       const days = Number(url.searchParams.get("days") ?? "28");
@@ -563,6 +930,7 @@ export function createApp({ config, store, linkedin, ga4 = null, now = Date.now 
     }
     if (url.pathname === "/api/login" && method === "POST") return login(request, response);
     if (!auth) throw new RequestError(401, "Sign in to continue.");
+    if (url.pathname === "/oauth/google/search-console/callback" && method === "GET") return searchConsoleCallback(url, response, auth);
     if (url.pathname === "/oauth/google/callback" && method === "GET") return googleCallback(url, response, auth);
     if (url.pathname === "/oauth/linkedin/callback" && method === "GET")
       return oauthCallback(url, response, auth);
@@ -582,7 +950,7 @@ export function createApp({ config, store, linkedin, ga4 = null, now = Date.now 
     throw new RequestError(404, "Not found.");
   }
 
-  return createServer(
+  const server = createServer(
     { requestTimeout: 45_000, headersTimeout: 15_000, maxHeaderSize: 8192 },
     (req, res) => {
       void handle(req, res).catch((error) => {
@@ -601,6 +969,103 @@ export function createApp({ config, store, linkedin, ga4 = null, now = Date.now 
       });
     },
   );
+
+  let running = null, timer = null;
+  async function runDue() {
+    const job = store.claimPost(now());
+    if (job) {
+      const project = store.getProject(job.project_id);
+      const draft = { ...job.content, id:job.draft_id, revision:job.revision+1 };
+      try {
+        const {provider,token} = useCredentials(project.id);
+        await sendClaimed(project,draft,provider,token);
+      } catch {
+        store.finishPublish(project.id,draft.id,draft.revision,{status:"needs_review",error:"Scheduled delivery was not confirmed. Check the Page."});
+      }
+    }
+    const item = store.claimReport(now());
+    if (item) {
+      let report = null;
+      try { report = await combined(store.getProject(item.project_id),item.days,item.sources); }
+      finally { store.finishReport(item,report); }
+    }
+  }
+  server.runDue = () => running ??= runDue().finally(() => { running = null; });
+  server.startWorker = () => {
+    if (timer) return;
+    const tick = () => server.runDue().catch(() => console.error("Scheduled operation could not complete. Check the project history."));
+    timer = setInterval(tick,5000);
+    timer.unref();
+    tick();
+  };
+  server.stopWorker = async () => { clearInterval(timer); timer=null; await running; };
+
+  // Limit provider load independently of the dashboard's caches.
+  let mcpActive = 0;
+  const mcpRates = new Map();
+  function beginMcpReport(grantId) {
+    const timestamp = now();
+    for (const [id, bucket] of mcpRates) if (!bucket.active && bucket.starts.every(start => start <= timestamp - minute)) mcpRates.delete(id);
+    let bucket = mcpRates.get(grantId);
+    if (!bucket) {
+      if (mcpRates.size >= 2048) throw new RequestError(429, "Reporting is busy.");
+      bucket = { active: 0, starts: [] }; mcpRates.set(grantId, bucket);
+    }
+    bucket.starts = bucket.starts.filter(start => start > timestamp - minute);
+    if (mcpActive >= 8 || bucket.active >= 2 || bucket.starts.length >= 30) throw new RequestError(429, "Reporting is busy.");
+    bucket.active++; mcpActive++; bucket.starts.push(timestamp);
+    return () => { bucket.active--; mcpActive--; };
+  }
+  // This listener is separate from the app and never bound to a public interface.
+  server.createMcpListener = () => {
+    if (!config.mcpPort) throw new Error("MCP reporting is disabled.");
+    return createServer({ requestTimeout: 45_000, headersTimeout: 15_000, maxHeaderSize: 8192 }, (req, res) => {
+      void (async () => {
+        setSecurityHeaders(res, false);
+        const headers = Object.keys(req.headers);
+        if (req.socket.remoteAddress !== "127.0.0.1" || req.headers.host !== `127.0.0.1:${req.socket.localPort}` ||
+            headers.some(h => h === "origin" || h === "forwarded" || h.startsWith("x-forwarded-") || h === "x-real-ip" || h === "via" || h === "cookie") ||
+            req.method !== "GET" || !req.url?.startsWith("/") || req.url.startsWith("//")) throw new RequestError(403, "Request rejected.");
+        const authorization = req.headers.authorization ?? "";
+        if (!/^Bearer [A-Za-z0-9_-]{43}$/.test(authorization)) throw new RequestError(401, "Invalid or expired grant.");
+        const tokenHash = keyOf(authorization.slice(7));
+        const grant = store.findMcpGrant(tokenHash, now());
+        if (!grant) throw new RequestError(401, "Invalid or expired grant.");
+        const url = new URL(req.url, `http://127.0.0.1:${req.socket.localPort}`);
+        if (url.pathname === "/projects" && !url.search) {
+          const p = store.getProject(grant.projectId);
+          return send(res, 200, { projects: [{ id: p.id, name: p.name }] });
+        }
+        const match = url.pathname.match(new RegExp(`^/projects/${uuidPath}/(ga4|linkedin)$`));
+        if (!match || match[1] !== grant.projectId) throw new RequestError(404, "Not found.");
+        if ([...url.searchParams.keys()].some(k => k !== "days") || url.searchParams.getAll("days").length !== 1 || !["7", "28", "90"].includes(url.searchParams.get("days"))) throw new RequestError(400, "Choose 7, 28 or 90 days.");
+        const days = Number(url.searchParams.get("days")), project = store.getProject(grant.projectId);
+        let result, linkedInToken = null;
+        const finish = beginMcpReport(grant.id);
+        try {
+          if (match[2] === "ga4") result = await ga4Report(grant.projectId, days, null, true);
+          else { const { provider, token } = useCredentials(project.id); linkedInToken = token; result = await provider.aggregateReport(token, project.organizationId, days); }
+        } finally { finish(); }
+        // Revocation, expiry or a disconnected/replaced account suppresses in-flight results.
+        const current = store.findMcpGrant(tokenHash, now());
+        if (!current || current.id !== grant.id) throw new RequestError(401, "Invalid or expired grant.");
+        if (linkedInToken !== null) {
+          const credentials = store.getCredentials(project.id), latest = store.getProject(project.id);
+          if (!credentials || credentials.accessToken !== linkedInToken || Date.parse(credentials.expiresAt) <= now() || latest.organizationId !== project.organizationId) throw new RequestError(409, "LinkedIn connection changed.");
+        }
+        const safeNumber = value => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER ? value : null;
+        const keys = match[2] === "ga4" ? ["activeUsers", "sessions", "screenPageViews", "keyEvents"] : ["impressions", "clicks", "reactions", "comments", "shares"];
+        const totals = Object.fromEntries(keys.map(k => [k, safeNumber(result.totals?.[k])]));
+        const allowedWarnings = new Set(["Totals: results may be subject to data thresholds.", "Totals: results are sampled.", "Totals: some data may be grouped into an other row.", "Totals: Google reports data truncation.", "Totals: some metrics are restricted.", "Totals: Google returned an empty report.", "Totals: report rows were limited.", "Totals: no data was returned.", "Property timezone or exact dates are unavailable.", "No aggregate statistics were returned.", "Aggregate statistics could not be retrieved."]);
+        const warnings = (Array.isArray(result.warnings) ? result.warnings : []).filter(w => allowedWarnings.has(w));
+        if (match[2] === "ga4") return send(res, 200, { days, timezone: typeof result.timezone === "string" && /^[A-Za-z0-9_+\/-]{1,100}$/.test(result.timezone) ? result.timezone : null,
+          startDate: /^\d{4}-\d{2}-\d{2}$/.test(result.startDate ?? "") ? result.startDate : null, endDate: /^\d{4}-\d{2}-\d{2}$/.test(result.endDate ?? "") ? result.endDate : null, totals, warnings });
+        return send(res, 200, { days, from: /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/.test(result.from ?? "") ? result.from : null,
+          to: /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/.test(result.to ?? "") ? result.to : null, totals, warnings });
+      })().catch(error => { if (!res.headersSent) send(res, error instanceof RequestError ? error.status : 502, { error: error instanceof RequestError && error.status < 500 ? error.message : "Aggregate report is unavailable." }); else res.end(); });
+    });
+  };
+  return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -609,18 +1074,26 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const store = openStore({ filename: config.filename, key: config.key });
     const linkedin = config.linkedin ? createLinkedIn(config.linkedin) : null;
     const ga4 = config.ga4 ? (await import("./ga4.js")).createGa4(config.ga4) : null;
-    const server = createApp({ config, store, linkedin, ga4 });
-    server.on("error", () => {
-      console.error("The server could not listen on the configured address.");
-      store.close();
-      process.exitCode = 1;
+    const gsc = config.gsc ? (await import("./gsc.js")).createGsc(config.gsc) : null;
+    const server = createApp({ config, store, linkedin, ga4, gsc, ads:createAds(process.env) });
+    server.once("listening",server.startWorker);
+    const mcpListener = config.mcpPort ? server.createMcpListener() : null;
+    let stopping = false;
+    const stop = () => {
+      if (stopping) return;
+      stopping = true;
+      const drained = server.stopWorker();
+      const listeners = [server, mcpListener].filter(Boolean);
+      let remaining = listeners.length;
+      for (const listener of listeners) listener.close(() => { if (--remaining === 0) drained.finally(() => store.close()); });
+    };
+    for (const listener of [server, mcpListener].filter(Boolean)) listener.on("error", () => {
+      console.error("A server could not listen on its configured address.");
+      process.exitCode = 1; stop();
     });
-    server.listen(config.port, config.host, () =>
-      console.log(`Social Post Desk listening at ${config.origin.origin}`),
-    );
-    for (const signal of ["SIGTERM", "SIGINT"]) {
-      process.once(signal, () => server.close(() => store.close()));
-    }
+    server.listen(config.port, config.host, () => console.log(`Social Post Desk listening at ${config.origin.origin}`));
+    if (mcpListener) mcpListener.listen(config.mcpPort, "127.0.0.1", () => console.log("Local MCP reporting listener enabled."));
+    for (const signal of ["SIGTERM", "SIGINT"]) process.once(signal, stop);
   } catch (error) {
     console.error(error instanceof Error ? error.message : "Could not start Social Post Desk.");
     process.exitCode = 1;
