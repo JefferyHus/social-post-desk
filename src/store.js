@@ -1,3 +1,4 @@
+import { installSchedules } from "./schedules.js";
 import { DatabaseSync } from "node:sqlite";
 import { randomBytes, randomUUID, createCipheriv, createDecipheriv } from "node:crypto";
 import {
@@ -71,6 +72,7 @@ export function openStore({ filename, key }) {
       project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
       property_id TEXT NOT NULL, token_nonce BLOB NOT NULL, token_ciphertext BLOB NOT NULL, token_tag BLOB NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS ads_customers (project_id TEXT PRIMARY KEY REFERENCES projects(id), customer TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS gsc_connections (
       project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
       site_url TEXT NOT NULL, token_nonce BLOB NOT NULL, token_ciphertext BLOB NOT NULL, token_tag BLOB NOT NULL
@@ -176,6 +178,12 @@ export function openStore({ filename, key }) {
     }
   }
   const result = {
+    ...installSchedules(db, tx),
+    adsCustomer(pid) {return stmt("SELECT customer FROM ads_customers WHERE project_id=?").get(pid)?.customer ?? null;},
+    setAdsCustomer(pid, customer) {
+      if (customer === null) stmt("DELETE FROM ads_customers WHERE project_id=?").run(pid);
+      else stmt("INSERT INTO ads_customers VALUES(?,?) ON CONFLICT(project_id) DO UPDATE SET customer=excluded.customer").run(pid,customer);
+    },
     listProjects() {
       return stmt("SELECT * FROM projects ORDER BY rowid").all().map(project);
     },
@@ -454,6 +462,7 @@ export function openStore({ filename, key }) {
     updateDraft(pid, id, revision, { body, linkUrl, linkTitle }) {
       return tx(() => {
         const d = needDraft(pid, id);
+        if (stmt("SELECT 1 FROM post_queue WHERE draft_id=? AND status=\'queued\'").get(id)) throw new StoreError(409, "Cancel the scheduled post before editing.");
         if (d.status !== "draft" || d.revision !== revision)
           throw new StoreError(409);
         stmt(
@@ -475,6 +484,7 @@ export function openStore({ filename, key }) {
         if (
           d.status !== "draft" ||
           d.revision !== revision ||
+          stmt("SELECT 1 FROM post_queue WHERE draft_id=? AND status=\'queued\'").get(id) ||
           !needProject(pid).organization_id
         )
           throw new StoreError(409);
@@ -514,6 +524,7 @@ export function openStore({ filename, key }) {
           pid,
           id,
         );
+        stmt("UPDATE post_queue SET status=?,detail=? WHERE draft_id=? AND status='sending'").run(outcome.status === "draft" ? "failed" : outcome.status, outcome.error ?? null, id);
         return draft(needDraft(pid, id));
       });
     },
@@ -531,6 +542,7 @@ export function openStore({ filename, key }) {
         )
           throw new StoreError(409);
         ensurePostUnassigned(pid, id, postUrl);
+        stmt("UPDATE post_queue SET status=\'published\',detail=NULL WHERE draft_id=? AND status IN (\'sending\',\'needs_review\')").run(id);
         stmt(
           "UPDATE drafts SET status='published',revision=revision+1,updated_at=?,post_url=?,published_at=?,error=NULL WHERE project_id=? AND id=?",
         ).run(now(), postUrl, publishedAt, pid, id);

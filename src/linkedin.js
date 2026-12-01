@@ -274,7 +274,9 @@ export function createLinkedIn({
   async function aggregateReport(token, organizationId, days) {
     const org = organization(organizationId);
     if (![7, 28, 90].includes(days)) throw new LinkedInError("Invalid report period", { status: 400 });
-    const end = new Date(), start = new Date(end.getTime() - days * 86400000);
+    const end = new Date();
+    end.setUTCHours(0, 0, 0, 0);
+    const start = new Date(end.getTime() - days * 86400000);
     const params = new URLSearchParams({ q: "organizationalEntity", organizationalEntity: org.urn });
     const interval = `timeIntervals=(timeRange:(start:${start.getTime()},end:${end.getTime()}),timeGranularityType:DAY)`;
     let totals = null; const warnings = [];
@@ -299,6 +301,7 @@ export function createLinkedIn({
     const to = end.toISOString();
     const warnings = [];
     let posts = [];
+    const daily = [];
     let totals = null;
     try {
       posts = await listPosts(token, org.id);
@@ -319,6 +322,10 @@ export function createLinkedIn({
       );
       if (!Array.isArray(d.elements)) throw new Error();
       const rows = d.elements.map((x) => stat(x.totalShareStatistics));
+      for (const [i, item] of d.elements.entries()) {
+        const time = Number(item.timeRange?.start);
+        if (rows[i] && time >= start.getTime() && time < end.getTime()) daily.push({ date: new Date(time).toISOString().slice(0, 10), ...rows[i] });
+      }
       if (!rows.every(Boolean)) throw new Error();
       if (rows.length)
         totals = rows.reduce((a, b) =>
@@ -356,7 +363,7 @@ export function createLinkedIn({
     for (let i = 0; i < posts.length; i += 4) {
       enriched.push(...(await Promise.all(posts.slice(i, i + 4).map(enrich))));
     }
-    return { from, to, totals, posts: enriched, warnings };
+    return { from, to, totals, daily, posts: enriched, warnings };
   }
   return { authorizeUrl, exchangeCode, verifyOrganization, publish, listPosts, report, aggregateReport };
 }

@@ -836,6 +836,15 @@ dialog::backdrop {
 #builder-form fieldset input { margin: 0; }
 #builder-dates:not([hidden]) { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .builder-templates { border-top: 1px solid #edf2ef; padding-top: 16px; }
+.workspace-controls {display:flex; gap:12px; align-items:end; flex-wrap:wrap; margin-block:12px;}
+.workspace-controls label {display:inline-grid; gap:4px;}
+.workspace-controls fieldset {border:1px solid #dce8e2; border-radius:8px; padding:10px;}
+.workspace-controls fieldset label {display:inline-flex; align-items:center;}
+.workspace-controls input[type=checkbox] {width:auto;}
+.schedule-row {border-top:1px solid #dce8e2; padding:12px 0; overflow-wrap:anywhere;}
+.schedule-row button, .schedule-row input {margin:4px;}
+#reports-view details {margin-top:12px;}
+#reports-view summary, #schedule-details summary {cursor:pointer;}
 #mcp-grants { border-top: 1px solid #dce8e2; margin-top: 16px; padding-top: 12px; }
 #mcp-grants h3 { margin: 0; font-size: 14px; }
 #mcp-secret-container { margin-top: 10px; }

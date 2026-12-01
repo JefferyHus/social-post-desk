@@ -6,7 +6,7 @@ const HEADERS = [
 ];
 
 // Spreadsheet applications may evaluate text after whitespace or control characters.
-function csvCell(value) {
+export function csvCell(value) {
   if (value === null || value === undefined) return '""';
   let text = String(value);
   if (typeof value !== "number" && (/^[\t\r\n]/.test(text) || /^[\s\u0000-\u001f\u007f]*[=+\-@]/u.test(text))) {

@@ -1,3 +1,4 @@
+import { mountWorkspace } from "/project-workspace.js";
 import { mountOpportunities } from "/seo-opportunities-ui.js";
 import { reportCsv, reportFilename, ga4ReportCsv, ga4ReportFilename, gscReportCsv, gscReportFilename, ga4BuilderCsv } from "/report-csv.js";
 import { createPreviewGuard } from "/ga4-builder-state.js";
@@ -360,6 +361,7 @@ async function chooseProject(id) {
   state.ga4Loading = false;
   state.project = state.projects.find((p) => p.id === id) || null;
   opportunities.projectChanged();
+  void workspace.refresh();
   state.selected = null;
   state.drafts = [];
   state.report = null;
@@ -606,7 +608,17 @@ $("#publish").addEventListener("click", () => {
     (state.selected.linkUrl
       ? `\n\n${state.selected.linkTitle || ""}\n${state.selected.linkUrl}`
       : "");
+  $("#schedule-details").open = false;
+  $("#post-time").value = "";
   $("#publish-dialog").showModal();
+});
+$("#schedule-details").addEventListener("toggle", () => { $("#confirm-publish").hidden = $("#schedule-details").open; });
+setButton($("#confirm-schedule"), async () => {
+  if (!state.selected || !unchanged()) throw new Error("Save the current draft before scheduling.");
+  const id = state.project.id;
+  await api(endpoint("/calendar"),send("POST",{draftId:state.selected.id, revision:state.selected.revision, pageId:state.project.organizationId, time:$("#post-time").value.trim(), zone:$("#post-zone").value.trim()}));
+  $("#publish-dialog").close();
+  if (id===state.project?.id) {showView("reports"); message("Post scheduled.");}
 });
 setButton($("#confirm-publish"), async () => {
   if (!state.selected || !unchanged()) throw new Error("Save your changes before publishing.");
@@ -645,12 +657,15 @@ $("#export-report").addEventListener("click", () => {
 $("#period").addEventListener("change", loadReport);
 function showView(view) {
   const analytics = view === "analytics", opView = view === "opportunities";
-  $("#publishing-view").hidden = analytics || opView;
-  $("#connection-pill").hidden = analytics || opView;
+  const reports = view === "reports";
+  $("#reports-view").hidden = !reports;
+  void workspace.refresh();
+  $("#publishing-view").hidden = analytics || opView || reports;
+  $("#connection-pill").hidden = analytics || opView || reports;
   $("#analytics-view").hidden = !analytics;
   $("#opportunities-view").hidden = !opView;
   if (opView) opportunities.show(); else opportunities.hide();
-  const active = $(opView ? "#nav-opportunities" : analytics ? "#nav-analytics" : "#nav-overview");
+  const active = $(reports ? "#nav-reports" : opView ? "#nav-opportunities" : analytics ? "#nav-analytics" : "#nav-overview");
   for (const item of document.querySelectorAll(".nav-item")) {
     item.classList.toggle("active", item === active);
     item.removeAttribute("aria-current");
@@ -660,6 +675,7 @@ function showView(view) {
   if (analytics) void loadGscReport();
   if (analytics || opView) window.scrollTo({ top: 0, behavior: "instant" });
 }
+$("#nav-reports").addEventListener("click", () => showView("reports"));
 $("#nav-analytics").addEventListener("click", () => showView("analytics"));
 $("#nav-opportunities").addEventListener("click", () => showView("opportunities"));
 $("#nav-overview").addEventListener("click", () => {
@@ -1066,4 +1082,5 @@ setButton($("#builder-delete"), async () => {
   if (state.project?.id === id) { await loadBuilderTemplates(); message("Report template deleted."); }
 });
 
+const workspace = mountWorkspace({api,project:()=>state.project,el,renderTable,setButton,message,showError,refreshProjects});
 start().catch(showError);

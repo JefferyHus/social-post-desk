@@ -2,7 +2,19 @@
 
 # Social Post Desk
 
-A private, self-hosted marketing workspace for publishing to LinkedIn Company Pages, tracking organic social performance, and reporting on website traffic through Google Analytics 4. The source is open under the MIT License. The application uses Node.js and SQLite and has no dependencies on a paid reporting or publishing connector.
+Social Post Desk runs on your computer. Schedule LinkedIn Company Page posts, see what brings people to your website, and save project reports from GA4, Search Console and LinkedIn. Connect Google Ads for campaign reporting. The MIT-licensed dashboard uses Node.js and SQLite.
+
+### Try it locally
+
+With Node.js 24 or newer installed, run these commands in a terminal.
+
+```sh
+git clone https://github.com/JefferyHus/social-post-desk.git
+cd social-post-desk
+npm run demo
+```
+
+Open [the local demo](http://127.0.0.1:3010) and sign in with `social-desk-demo`. Choose **Example Studio → Reports & calendar** to explore fictional data. The demo needs no API credentials or package install. Press Ctrl+C to stop it.
 
 https://github.com/user-attachments/assets/6e20a12b-07af-4601-8162-b01b8dac2bfc
 
@@ -27,14 +39,15 @@ Run `npm run demo` with Node.js 24 or later. Open [the demo](http://127.0.0.1:30
 
 ## Run a private instance
 
-Use a maintained release of Node.js 24 or newer on a Unix-like system. No package installation is needed.
+Use Node.js 24 or newer on macOS or Linux. On Windows, use a Linux environment such as WSL2 and clone into its Linux home directory so private file permissions work. From the checkout, initialize the instance once.
 
 ```sh
-umask 077
-cp .env.example .env
+npm run setup
 ```
 
-Edit `.env` locally. Set `SOCIAL_DESK_PASSWORD` to a long, unique password and `SOCIAL_DESK_ENCRYPTION_KEY` to a separate 64-character hexadecimal value. To generate the key, run `openssl rand -hex 32` in a private terminal and put the result directly in `.env`. Keep the key and a private database backup together in your secure backup process. Losing the key makes stored platform credentials unreadable.
+Setup writes a private `.env` containing independently generated credentials and preserves an existing configuration. Open the file in your editor to read the sign-in password. For manual setup, copy `.env.example` to `.env` under `umask 077`.
+
+For manual setup, set `SOCIAL_DESK_PASSWORD` to a long, unique password and `SOCIAL_DESK_ENCRYPTION_KEY` to a separate 64-character hexadecimal value. To generate the key, run `openssl rand -hex 32` in a private terminal and put the result directly in `.env`. Keep the key and a private database backup together in your secure backup process. Losing the key makes stored platform credentials unreadable.
 
 ```sh
 npm start
@@ -42,7 +55,7 @@ npm start
 
 Open [the local app](http://127.0.0.1:3000). Sessions expire after eight hours. A restart signs users out and cancels unfinished OAuth handshakes. Use a private data directory that is writable only by the operating-system account running the app. The default is `data/`.
 
-For remote access, run one process on a loopback address behind a TLS reverse proxy on the same host. Set `APP_ORIGIN` to the exact external HTTPS origin. Preserve the public Host header, and prevent the proxy from logging query parameters on `/oauth/linkedin/callback` and `/oauth/google/callback`. Restrict access to your team, ideally through a private network or a trusted access gateway. This version has a single operator login, so each authenticated operator can see all projects in that instance.
+For remote access, run one process on a loopback address behind a TLS reverse proxy on the same host. Set `APP_ORIGIN` to the exact external HTTPS origin. Preserve the public Host header, and prevent the proxy from logging query parameters on all `/oauth/` callback routes. Restrict access to your team, ideally through a private network or a trusted access gateway. This version has a single operator login, so each authenticated operator can see all projects in that instance.
 
 ## Connect a LinkedIn Company Page
 
@@ -70,15 +83,30 @@ Each project has one Google Analytics connection. Disconnecting removes its save
 
 ## Google Search Console
 
-Configure the same Google OAuth client credentials used for GA4 and register `<APP_ORIGIN>/oauth/google/search-console/callback` as a second redirect. Search Console asks for its own `webmasters.readonly` consent. In Website analytics, connect Google and select an authorized Domain or URL-prefix property. Disconnect removes its locally stored refresh token independently of GA4; use Google's account controls to revoke the authorization at Google.
+Enable the Google Search Console API in your Google Cloud project. Configure the same Google OAuth client credentials used for GA4 and register `<APP_ORIGIN>/oauth/google/search-console/callback` as a second redirect. Search Console asks for its own `webmasters.readonly` consent. In Website analytics, connect Google and select an authorized Domain or URL-prefix property. Disconnect removes its locally stored refresh token independently of GA4; use Google's account controls to revoke the authorization at Google.
 
 The report shows finalized web search data for the displayed Pacific Time dates. Totals come from Google's aggregate response; daily, query and page tables may be incomplete and query/page rows are limited to 100. Empty or unavailable values are not interpreted as zero. CSV export uses the currently displayed report. The demo uses fictional properties and data.
+
+## Project reports and scheduled work
+
+In **Reports & calendar**, choose 7, 28 or 90 days. The CSV includes each source's account, dates, timezone, scope, and warnings. Search Console CTR is a fraction. LinkedIn company totals end at an exclusive UTC boundary. Lifetime post metrics have their own rows. A dash in the dashboard and a blank CSV cell indicate an unavailable value.
+
+Recurring reports use the selected period and sources. Choose daily or Monday delivery at 09:00 in an IANA timezone such as `Europe/Paris`. Keep the server running to execute jobs. After downtime it processes one overdue report per schedule, then resumes the regular cadence. The project retains its latest 20 successful snapshots and CSVs in private SQLite storage. View the last attempt, download a snapshot, pause, resume or remove schedules in the same panel.
+
+To schedule a LinkedIn post, save a draft, open **Review & publish**, verify the Page and complete text, then expand **Schedule for later**. Enter the local date and time with the correct UTC offset and timezone. The offset distinguishes the two occurrences of a repeated autumn hour. Cancel or reschedule a queued post from the publishing calendar. Cancel before editing its text. The worker allows 15 minutes after the due time to catch up. A later restart marks the post missed. Unconfirmed sends require reconciliation in **Activity**. Successful posts appear there with their permalink.
+
+## Connect Google Ads
+
+1. Enable Google Ads API in the Cloud project that owns your OAuth client. Test access works with test customers. Production reporting requires Explorer, Basic or Standard access. Google now assigns access to the Cloud project and ignores legacy developer tokens. [Google's access levels](https://developers.google.com/google-ads/api/docs/api-policy/access-levels) and [developer token migration](https://developers.google.com/google-ads/api/docs/api-policy/developer-token).
+2. Authorize a Google account with read access to the target Ads customer and obtain its offline refresh token with the `https://www.googleapis.com/auth/adwords` scope. Use a dedicated read-only Ads user. [Google Ads OAuth setup](https://developers.google.com/google-ads/api/docs/oauth/overview).
+3. Put `GOOGLE_ADS_CLIENT_ID`, `GOOGLE_ADS_CLIENT_SECRET` and `GOOGLE_ADS_REFRESH_TOKEN` in the private server environment. If using a manager account, also set its ten-digit `GOOGLE_ADS_MANAGER_ID`. Restart the app.
+4. Under **Reports & calendar → Google Ads campaigns**, enter the ten-digit client customer ID. The app verifies access before binding it to the project. Choose inclusive start and end dates to preview or download campaigns. Spend and average CPC use the customer's currency. CTR is a fraction, and conversions follow the customer's attribution settings and can be fractional. Disconnect removes the project binding. To revoke the shared server credential, revoke its Google authorization.
 
 ## Data handling
 
 - The application has no tracking scripts or hosted dependencies.
 - OAuth app secrets and platform tokens stay on the server. GA4 reports are visible to signed-in operators and exported on request.
-- SQLite keeps project information, drafts and publishing activity private to the instance. LinkedIn access tokens and Google refresh tokens are encrypted with AES-256-GCM. Google access tokens and reports are cached briefly in process memory. Keep the database private because draft and activity text is readable on disk.
+- SQLite keeps project information, drafts and publishing activity private to the instance. LinkedIn access tokens and Google refresh tokens are encrypted with AES-256-GCM. Google access tokens and reports are cached briefly in process memory. Keep the database private because draft text, schedule snapshots and saved reports are readable on disk.
 - LinkedIn receives the contents of a post only when you confirm publication. Public posts appear on LinkedIn. The repository contains application code and synthetic tests.
 
 See [SECURITY.md](SECURITY.md) before deploying remotely.

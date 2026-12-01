@@ -2,6 +2,8 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
+import { createAds } from "./google-ads.js";
+import { projectReport, projectCsv, sources } from "./project-report.js";
 import { loadConfig } from "./config.js";
 import { createLinkedIn, LinkedInError } from "./linkedin.js";
 import { openStore, StoreError } from "./store.js";
@@ -24,6 +26,7 @@ const draftRoute = new RegExp(`^drafts/${uuidPath}(?:/(publish|reconcile))?$`);
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
   ["/styles.css", ["styles.css", "text/css; charset=utf-8"]],
+  ["/project-workspace.js", ["project-workspace.js", "text/javascript; charset=utf-8"]],
   ["/app.js", ["app.js", "text/javascript; charset=utf-8"]],
   ["/report-csv.js", ["report-csv.js", "text/javascript; charset=utf-8"]],
   ["/seo-opportunities.js", ["seo-opportunities.js", "text/javascript; charset=utf-8"]],
@@ -159,10 +162,11 @@ function providerMessage(error) {
   }
 }
 
-export function createApp({ config, store, linkedin, ga4 = null, gsc = null, now = Date.now }) {
+export function createApp({ config, store, linkedin, ga4 = null, gsc = null, ads = null, now = Date.now }) {
   const sessions = new Map();
   const connectionRequests = new Map();
   const ga4Requests = new Map();
+  const adsVerifications = new Map();
   const ga4States = new Map();
   const gscRequests = new Map();
   const gscStates = new Map();
@@ -226,6 +230,7 @@ export function createApp({ config, store, linkedin, ga4 = null, gsc = null, now
   function projectView(project) {
     return {
       ...project,
+      ads: {enabled:Boolean(ads), customer:store.adsCustomer(project.id)},
       mcpEnabled: Boolean(config.mcpPort),
       connection: linkedin ? project.connection : "unconfigured",
       gsc: { status: !gsc ? "unconfigured" : store.getGscConnection(project.id) ? "connected" : "disconnected", siteUrl: store.getGscConnection(project.id)?.siteUrl ?? null },
@@ -257,7 +262,10 @@ export function createApp({ config, store, linkedin, ga4 = null, gsc = null, now
     const key = `${project.id}:${days}`;
     const cached = reports.get(key);
     if (cached && cached.expires > now()) return cached.result;
-    const result = provider.report(token, project.organizationId, days).catch((error) => {
+    const result = provider.report(token, project.organizationId, days).then(report => {
+      if (reports.get(key)?.result !== result) throw new RequestError(409, "LinkedIn connection changed. Reload the report.");
+      return report;
+    }).catch((error) => {
       if (reports.get(key)?.result === result) reports.delete(key);
       throw error;
     });
@@ -315,6 +323,7 @@ export function createApp({ config, store, linkedin, ga4 = null, gsc = null, now
       } catch (error) {
         if (error instanceof RequestError) throw error;
         if (error instanceof ReportValidationError) throw new RequestError(400, error.message);
+        if (error.status === 429) throw new RequestError(429, "Google Analytics rate limit reached.");
         throw new RequestError(502, "Google Analytics report is unavailable. Check the connection and permissions.");
       }
     })();
@@ -421,8 +430,8 @@ export function createApp({ config, store, linkedin, ga4 = null, gsc = null, now
       } catch (error) {
         if (error instanceof RequestError) throw error;
         throw new RequestError(
-          502,
-          "Search Console report is unavailable. Check the connection and permissions.",
+          error.status === 429 ? 429 : 502,
+          error.status === 429 ? "Search Console rate limit reached. Try again later." : "Search Console report is unavailable. Check the connection and permissions.",
         );
       }
     })();
@@ -560,6 +569,11 @@ export function createApp({ config, store, linkedin, ga4 = null, gsc = null, now
   async function publish(project, draftId, revision, response) {
     const { provider, token } = useCredentials(project.id);
     const draft = store.claimPublish(project.id, draftId, revision);
+    return send(response, 200, await sendClaimed(project, draft, provider, token));
+  }
+
+  async function sendClaimed(project, draft, provider, token) {
+    const draftId = draft.id;
     let published;
     try {
       published = await provider.publish(token, project.organizationId, draft);
@@ -572,7 +586,7 @@ export function createApp({ config, store, linkedin, ga4 = null, gsc = null, now
         status: uncertain ? "needs_review" : "draft",
         error: message,
       });
-      return send(response, 200, current);
+      return current;
     }
     const current = store.finishPublish(project.id, draftId, draft.revision, {
       status: "published",
@@ -580,7 +594,7 @@ export function createApp({ config, store, linkedin, ga4 = null, gsc = null, now
       publishedAt: new Date(now()).toISOString(),
     });
     clearReports(project.id);
-    return send(response, 200, current);
+    return current;
   }
 
   async function reconcile(project, draftId, response) {
@@ -614,9 +628,67 @@ export function createApp({ config, store, linkedin, ga4 = null, gsc = null, now
     return send(response, 200, current);
   }
 
+  async function combined(project, days, selected = sources) {
+    if (![7, 28, 90].includes(days)) throw new RequestError(400, "Choose 7, 28 or 90 days.");
+    const report = await projectReport(projectView(project), days, selected, {
+      ga4: () => ga4Report(project.id, days),
+      gsc: () => gscReport(project.id, days),
+      linkedin: () => loadReport(project, days),
+    });
+    return { ...report, csv: projectCsv(report) };
+  }
+
   async function projectRequest(request, response, url, session, projectId, tail) {
     const project = store.getProject(projectId);
     const method = request.method;
+    if (tail === "calendar" && method === "GET") return send(response,200,store.calendar(projectId));
+    if (tail === "calendar" && method === "POST") {
+      useCredentials(projectId);
+      const input=await readJson(request);
+      return send(response,201,store.schedulePost(projectId,input.draftId,input,now()));
+    }
+    if (tail === "schedules" && method === "GET") return send(response,200,{schedules:store.schedules(projectId),history:store.history(projectId)});
+    if (tail === "schedules" && method === "POST") return send(response,201,store.createSchedule(projectId,await readJson(request),now()));
+    const item=tail?.match(new RegExp(`^(calendar|schedules|snapshots)/${uuidPath}$`));
+    if (item) {
+      const [,kind,id]=item;
+      if (kind==="snapshots" && method==="GET") return send(response,200,store.snapshot(projectId,id));
+      if (kind==="calendar" && method==="DELETE") store.cancelPost(projectId,id);
+      else if (kind==="calendar" && method==="PATCH") store.movePost(projectId,id,await readJson(request),now());
+      else if (kind==="schedules" && method==="DELETE") store.removeSchedule(projectId,id);
+      else if (kind==="schedules" && method==="PATCH") store.pauseSchedule(projectId,id,(await readJson(request)).paused,now());
+      else throw new RequestError(404,"Not found.");
+      return send(response,200,{updated:true});
+    }
+    if (tail === "ads/connection" && method === "DELETE") {
+      adsVerifications.delete(projectId);
+      store.setAdsCustomer(projectId,null);
+      return send(response,200,{disconnected:true});
+    }
+    if (tail?.startsWith("ads/")) {
+      if (!ads) throw new RequestError(409,"Configure Google Ads credentials on the server.");
+      if (tail==="ads/connection" && method==="POST") {
+        const {customer}=await readJson(request);
+        const attempt = Symbol();
+        adsVerifications.set(projectId, attempt);
+        try {
+          const account = await ads.verify(customer);
+          if (adsVerifications.get(projectId) !== attempt) throw new RequestError(409, "The customer selection changed. Try again.");
+          store.setAdsCustomer(projectId,account.customer);
+          return send(response,200,account);
+        } finally {
+          if (adsVerifications.get(projectId) === attempt) adsVerifications.delete(projectId);
+        }
+      }
+      if (tail==="ads/report" && method==="GET") {
+        const customer=store.adsCustomer(projectId);
+        if (!customer) throw new RequestError(409,"Connect a Google Ads customer.");
+        const report=await ads.report(customer,url.searchParams.get("start"),url.searchParams.get("end"));
+        if(store.adsCustomer(projectId)!==customer) throw new RequestError(409,"Customer changed. Reload the report.");
+        return send(response,200,report);
+      }
+    }
+    if (tail === "project-report" && method === "GET") return send(response, 200, await combined(project, Number(url.searchParams.get("days") ?? 28)));
     if (!tail && method === "PATCH") {
       const input = projectInput(await readJson(request), project);
       const updated = store.updateProject(projectId, input);
@@ -898,6 +970,36 @@ export function createApp({ config, store, linkedin, ga4 = null, gsc = null, now
     },
   );
 
+  let running = null, timer = null;
+  async function runDue() {
+    const job = store.claimPost(now());
+    if (job) {
+      const project = store.getProject(job.project_id);
+      const draft = { ...job.content, id:job.draft_id, revision:job.revision+1 };
+      try {
+        const {provider,token} = useCredentials(project.id);
+        await sendClaimed(project,draft,provider,token);
+      } catch {
+        store.finishPublish(project.id,draft.id,draft.revision,{status:"needs_review",error:"Scheduled delivery was not confirmed. Check the Page."});
+      }
+    }
+    const item = store.claimReport(now());
+    if (item) {
+      let report = null;
+      try { report = await combined(store.getProject(item.project_id),item.days,item.sources); }
+      finally { store.finishReport(item,report); }
+    }
+  }
+  server.runDue = () => running ??= runDue().finally(() => { running = null; });
+  server.startWorker = () => {
+    if (timer) return;
+    const tick = () => server.runDue().catch(() => console.error("Scheduled operation could not complete. Check the project history."));
+    timer = setInterval(tick,5000);
+    timer.unref();
+    tick();
+  };
+  server.stopWorker = async () => { clearInterval(timer); timer=null; await running; };
+
   // Limit provider load independently of the dashboard's caches.
   let mcpActive = 0;
   const mcpRates = new Map();
@@ -973,15 +1075,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const linkedin = config.linkedin ? createLinkedIn(config.linkedin) : null;
     const ga4 = config.ga4 ? (await import("./ga4.js")).createGa4(config.ga4) : null;
     const gsc = config.gsc ? (await import("./gsc.js")).createGsc(config.gsc) : null;
-    const server = createApp({ config, store, linkedin, ga4, gsc });
+    const server = createApp({ config, store, linkedin, ga4, gsc, ads:createAds(process.env) });
+    server.once("listening",server.startWorker);
     const mcpListener = config.mcpPort ? server.createMcpListener() : null;
     let stopping = false;
     const stop = () => {
       if (stopping) return;
       stopping = true;
+      const drained = server.stopWorker();
       const listeners = [server, mcpListener].filter(Boolean);
       let remaining = listeners.length;
-      for (const listener of listeners) listener.close(() => { if (--remaining === 0) store.close(); });
+      for (const listener of listeners) listener.close(() => { if (--remaining === 0) drained.finally(() => store.close()); });
     };
     for (const listener of [server, mcpListener].filter(Boolean)) listener.on("error", () => {
       console.error("A server could not listen on its configured address.");

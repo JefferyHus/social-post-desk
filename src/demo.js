@@ -1,3 +1,4 @@
+import { createAds } from "./google-ads.js";
 import { resolveDates, validateSpec } from "./ga4-builder.js";
 import { randomBytes } from "node:crypto";
 import { loadConfig } from "./config.js";
@@ -246,7 +247,25 @@ const gsc = {
     };
   },
 };
-const server = createApp({ config, store, linkedin: provider, ga4, gsc });
+const demoCustomer = "4242001001";
+store.setAdsCustomer(exampleStudio.id, demoCustomer);
+const ads = createAds({
+  GOOGLE_ADS_CLIENT_ID: "demo",
+  GOOGLE_ADS_CLIENT_SECRET: "fictional",
+  GOOGLE_ADS_REFRESH_TOKEN: "fictional",
+}, async (url, options) => {
+  if (url === "https://oauth2.googleapis.com/token") return Response.json({access_token:"fictional"});
+  if (!url.includes("/customers/" + demoCustomer + "/")) return new Response(null, {status:403});
+  if (JSON.parse(options.body).query.includes("FROM customer")) return Response.json({
+    results:[{customer:{id:demoCustomer, currencyCode:"EUR", timeZone:"Europe/Paris"}}],
+  });
+  return Response.json({results:[{
+    campaign:{id:"101", name:"Workshop registration"},
+    metrics:{costMicros:"37250000", impressions:"1800", clicks:"50", ctr:50/1800, averageCpc:"745000", conversions:3.5},
+  }]});
+});
+const server = createApp({ config, store, linkedin: provider, ga4, gsc, ads });
+server.once("listening",server.startWorker);
 if (config.mcpPort) server.createMcpListener().listen(config.mcpPort, "127.0.0.1");
 server.listen(config.port, config.host, () => {
   console.log(`Synthetic demo: ${config.origin.origin} · password: ${password}`);
@@ -257,5 +276,5 @@ server.on("error", () => {
   process.exitCode = 1;
 });
 for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.once(signal, () => server.close(() => store.close()));
+  process.once(signal, async () => { await server.stopWorker(); server.close(() => store.close()); });
 }
