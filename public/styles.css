@@ -836,3 +836,8 @@ dialog::backdrop {
 #builder-form fieldset input { margin: 0; }
 #builder-dates:not([hidden]) { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .builder-templates { border-top: 1px solid #edf2ef; padding-top: 16px; }
+#mcp-grants { border-top: 1px solid #dce8e2; margin-top: 16px; padding-top: 12px; }
+#mcp-grants h3 { margin: 0; font-size: 14px; }
+#mcp-secret-container { margin-top: 10px; }
+#mcp-secret { display: block; width: 100%; margin-top: 5px; }
+.mcp-grant-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; }
